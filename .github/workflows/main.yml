@@ -46,25 +46,73 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Resolve verified Fabric Maven versions for 1.21.11
+      - name: Resolve verified Fabric Maven versions & bypass Maven Central 403
         working-directory: ${{ steps.locate.outputs.proj_dir }}
         run: |
           set -e
           MC_VER="1.21.11"
           LOADER=$(curl -fsSL --retry 3 "https://meta.fabricmc.net/v2/versions/loader/${MC_VER}" | jq -r '.[0].loader.version // empty' || true)
           FAPI=$(curl -fsSL --retry 3 "https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml" \
-            | grep -oE "<version>[^<]*\\+${MC_VER}</version>" \
-            | sed -E 's/<\\/?version>//g' \
+            | grep -oE "<version>[^<]*\+${MC_VER}</version>" \
+            | sed -E 's/<\/?version>//g' \
             | tail -n 1 || true)
 
           if [ -n "$LOADER" ]; then
             sed -i "s/^loader_version=.*/loader_version=${LOADER}/" gradle.properties
-            echo "Verified Fabric Loader (Maven): $LOADER"
+            echo "Verified Fabric Loader: $LOADER"
           fi
           if [ -n "$FAPI" ]; then
             sed -i "s/^fabric_version=.*/fabric_version=${FAPI}/" gradle.properties
-            echo "Verified Fabric API (Maven): $FAPI"
+            echo "Verified Fabric API: $FAPI"
           fi
+
+          # Bypass Maven Central 403 Forbidden on GitHub runners via Google's official Maven Central GCS Mirror
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = 'https://maven-central.storage-download.googleapis.com/maven2'
+                  }
+              }
+          }
+          EOF
+
+          sed -i "s|mavenCentral()|maven { url = 'https://maven-central.storage-download.googleapis.com/maven2' }|g" build.gradle
+
+          cat << 'EOF' > mirror-init.gradle
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirrorUri = URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+
+          allprojects {
+              buildscript {
+                  repositories.all { repo ->
+                      if (repo instanceof MavenArtifactRepository && repo.url != null) {
+                          def u = repo.url.toString()
+                          if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                              repo.setUrl(mirrorUri)
+                          }
+                      }
+                  }
+              }
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url != null) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUri)
+                      }
+                  }
+              }
+          }
+          EOF
+
+          echo "Verifying Google Maven Central Mirror..."
+          curl -fsI "https://maven-central.storage-download.googleapis.com/maven2/com/google/guava/guava/28.0-jre/guava-28.0-jre.pom" | head -n 1
           cat gradle.properties
 
       - name: Setup Gradle
@@ -74,9 +122,7 @@ jobs:
 
       - name: Build Xevra 1.1.0 JAR
         working-directory: ${{ steps.locate.outputs.proj_dir }}
-        run: |
-          set -e
-          gradle build --no-daemon --refresh-dependencies || gradle build --no-daemon
+        run: gradle build --no-daemon -I mirror-init.gradle
 
       - name: Upload Xevra 1.1.0 Artifact
         uses: actions/upload-artifact@v4
